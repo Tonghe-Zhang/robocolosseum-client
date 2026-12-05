@@ -21,8 +21,9 @@ log = logging.getLogger(__name__)
 
 
 class PlaybackWorker:
-    def __init__(self, robot, stopped, *, hz=200):
+    def __init__(self, robot, stopped, *, hz=200, trace=None):
         self.robot, self.stopped = robot, stopped
+        self.trace = trace
         self.dt = 1 / hz
         left, right = robot._read_positions()
         bounds = np.column_stack((np.r_[robot.low[:6], 0, robot.low[6:], 0],
@@ -34,11 +35,11 @@ class PlaybackWorker:
         self.error = None
         self.thread = threading.Thread(target=self._run, name='yam-linear-playback', daemon=True)
 
-    def enqueue(self, identity, targets):
+    def enqueue(self, identity, targets, stationary_arms=(False, False)):
         # Validate complete chunks before accepting any of their commands.
         targets = np.array([self.robot._validated_action(row, policy=True) for row in targets])
         with self.lock:
-            self.playback.enqueue(identity, targets, time.monotonic())
+            self.playback.enqueue(identity, targets, time.monotonic(), stationary_arms=stationary_arms)
 
     def _run(self):
         tick = time.monotonic()
@@ -58,6 +59,14 @@ class PlaybackWorker:
                 if self.quit.is_set() or self.stopped():
                     break
                 self.robot._send_action(target)
+                if self.trace is not None:
+                    monitor = getattr(self.robot, '_linear_monitor', None)
+                    snapshot = getattr(monitor, 'latest', None)
+                    self.trace.emit('command', target=target,
+                        feedback=snapshot, tick_late_ms=max(0, now-tick)*1000,
+                        chunk=None if self.playback.active is None else self.playback.active[0],
+                        row=self.playback.row, underflows=self.playback.underflows,
+                        holding=self.playback.active is None and not self.playback.queue)
                 for event in events:
                     self.events.put(event)
                 tick += self.dt
@@ -80,7 +89,7 @@ class PlaybackWorker:
 
 
 async def run_linear_trial(*, robot, client, config, task, robot_call, read_observation,
-                           stopped, recorder, roboeval, event, local_mode, deadline):
+                           stopped, recorder, roboeval, event, local_mode, deadline, trace_path=None):
     if robot.action_space_name != 'joint_position' or robot.action_dim != 14:
         raise ValueError('Linear playback requires 14-D YAM joint positions')
     if client.model.get('control_hz', config.control_hz) != 30:
@@ -97,6 +106,9 @@ async def run_linear_trial(*, robot, client, config, task, robot_call, read_obse
         await robot_call(robot.cameras[name].read)  # Warm before starting control.
     stop = threading.Event()
     worker = await robot_call(PlaybackWorker, robot, lambda: stop.is_set() or stopped())
+    from .control_trace import ControlTrace
+    trace = ControlTrace(trace_path) if trace_path is not None else None
+    worker.trace = trace
     pending = None
     plans = {}
     submitted = 0
@@ -113,9 +125,18 @@ async def run_linear_trial(*, robot, client, config, task, robot_call, read_obse
             image_encoding='raw' if local_mode else config.image_encoding,
             jpeg_quality=config.jpeg_quality)
         sent = time.monotonic()
+        if trace is not None:
+            trace.emit('request', step=step, capture_begin=begin, captured=captured,
+                       send_begin=sent, joints=current.joints, gripper=current.gripper)
         plan = await client.infer(observation, deadline_ms=config.deadline_ms)
         actions = action_chunk(plan, control_step=step, expected_dim=14)
-        if len(actions) < 2:
+        if trace is not None:
+            trace.emit('response', step=step, plan_id=plan.plan_id, actions=actions,
+                       done=bool(getattr(plan, 'done', False)),
+                       stationary_arms=list(getattr(plan, 'stationary_arms', ())),
+                       capture_ms=(captured-begin)*1000, encode_ms=(sent-captured)*1000,
+                       request_ms=(time.monotonic()-sent)*1000)
+        if len(actions) < 2 and not getattr(plan, 'done', False):
             raise ValueError('Linear playback requires at least two action knots per response')
         event('inference', stamp=sent, plan_id=plan.plan_id, start_step=step,
               observation_started_monotonic_s=begin, observation_monotonic_s=captured,
@@ -138,6 +159,10 @@ async def run_linear_trial(*, robot, client, config, task, robot_call, read_obse
             if pending is not None and pending.done():
                 plan, actions, current, captured = pending.result()
                 pending = None
+                if getattr(plan, 'done', False):
+                    terminal = True
+                    # Drain already accepted commands; never execute terminal zeros.
+                    continue
                 identity += 1
                 plans[identity] = (plan, actions, current, captured, submitted)
                 # Refuse partial chunks rather than execute beyond the trial limit.
@@ -147,9 +172,11 @@ async def run_linear_trial(*, robot, client, config, task, robot_call, read_obse
                 terminal = bool(getattr(plan, 'done', False))
                 if roboeval is not None:
                     roboeval.plan(plan, action_space='joint_position', executable_length=len(actions))
-                worker.enqueue(identity, actions)
+                worker.enqueue(identity, actions, tuple(getattr(plan, 'stationary_arms', ())) or (False, False))
             while not worker.events.empty():
                 chunk, row, count, stamp = worker.events.get_nowait()
+                if trace is not None:
+                    trace.emit('playback', chunk=chunk, row=row, count=count, boundary=stamp)
                 plan, actions, current, captured, first_step = plans[chunk]
                 if row == count:
                     completed = max(completed, first_step + count)
@@ -179,3 +206,6 @@ async def run_linear_trial(*, robot, client, config, task, robot_call, read_obse
                 pending.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await pending
+
+            if trace is not None:
+                await asyncio.to_thread(trace.close)

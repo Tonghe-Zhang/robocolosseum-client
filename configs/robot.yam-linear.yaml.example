@@ -1,0 +1,55 @@
+url: ws://127.0.0.1:8999/ws
+api_url: http://127.0.0.1:8999
+# Placeholder for offline mode; no network credentials.
+token: offline-local-only
+institution: YOUR_INSTITUTION
+robot_type: yam
+track: open
+policy_server_url: ws://127.0.0.1:8000
+control_hz: 30
+# Native capture is RGB 1280x720 at 30 FPS per camera.
+cameras:
+  head_image: TOP_REALSENSE_SERIAL
+  left_image: LEFT_WRIST_REALSENSE_SERIAL
+  right_image: RIGHT_WRIST_REALSENSE_SERIAL
+adapter_config:
+  playback_mode: linear
+  capture_width: 1280
+  capture_height: 720
+  startup_joint_position: [0, 0, 0.3490658504, -0.3490658504, 0, 0, 0, 0, 0.3490658504, -0.3490658504, 0, 0]
+  open_grippers_after_home: true
+  left_channel: can_left
+  right_channel: can_right
+  # REQUIRED calibrated raw gripper motor positions, [closed, open].
+  # Passed to I2RT to avoid automatic gripper calibration during startup.
+  left_gripper_limits: null
+  right_gripper_limits: null
+  # Optional SDK motor_offset[6] recorded together with each calibration (rad).
+  # When supplied, rebase these limits into the SDK's current startup frame.
+  # Leave null for legacy limits already expressed in the current SDK frame.
+  left_gripper_calibration_offset: null
+  right_gripper_calibration_offset: null
+  # REQUIRED 12-element arrays, left six then right six, in radians.
+  # Limits must include zero: normal executed trials return both arms to joint zero.
+  joint_low: null
+  joint_high: null
+  # Required legacy setting; linear mode uses the measured-motion monitor instead.
+  joint_max_step: null
+  # reject (default): reject target-minus-measured changes above joint_max_step.
+  # interpolate: send linear intermediate targets at 30 Hz until the policy
+  # target is sent; joint_max_step bounds command increments in this mode.
+  # clip: truncate a target to measured +/- joint_max_step and continue.
+  joint_step_mode: reject
+  # Return-to-zero arrival tolerance, radians; independent of interpolation step.
+  zero_position_tolerance: 0.05
+  camera_timeout_ms: 3000
+  # RealSense role whose aligned depth is streamed when a CaP-X model asks for it
+  # (Policy Server capx_camera); only sent to the Policy Server, never recorded.
+  # depth_camera: head_image
+recording: true
+skip_upload: true
+max_trial_steps: 800
+# test: true bypasses all hardware, including calibration checks. In remote trials the
+# synthetic robot announces the real YAM contract (12 joints + 2 grippers, joint_position 14-D,
+# control_hz 30), so a remote Policy Server can be tested without the station.
+test: false

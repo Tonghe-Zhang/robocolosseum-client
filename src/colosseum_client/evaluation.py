@@ -528,7 +528,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                     robot=robot, client=client, config=config, task=task,
                     robot_call=robot_call, read_observation=read_observation,
                     stopped=policy_stop_requested, recorder=recorder, roboeval=roboeval,
-                    event=event, local_mode=local_mode, deadline=deadline)
+                    event=event, local_mode=local_mode, deadline=deadline,
+                    trace_path=path / 'control-trace.jsonl')
             else:
                 while step < task['max_steps']:
                     if sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:

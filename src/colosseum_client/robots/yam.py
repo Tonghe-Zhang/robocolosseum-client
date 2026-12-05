@@ -192,7 +192,7 @@ class _RealSenseCamera:
     the local Policy Server; recordings and uploads stay RGB.
     """
 
-    def __init__(self, serial, timeout_ms, depth=False, *, continuous=False):
+    def __init__(self, serial, timeout_ms, depth=False, *, continuous=False, width=640, height=480):
         try:
             import pyrealsense2 as rs
         except ImportError as exc:
@@ -202,14 +202,14 @@ class _RealSenseCamera:
         self.align = self.depth_scale = self.intrinsics = self._depth_m = None
         settings = rs.config()
         settings.enable_device(str(serial))
-        settings.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, 30)
+        settings.enable_stream(rs.stream.color, width, height, rs.format.rgb8, 30)
         if depth:
             settings.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
         try:
             self.profile = profile = self.pipeline.start(settings)
             if depth:
                 # Each depth pixel then indexes the same color pixel; images are
-                # sent at the native 640x480, so the intrinsics need no scaling.
+                # sent at native color resolution, so intrinsics need no scaling.
                 self.align = rs.align(rs.stream.color)
                 self.depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
                 k = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
@@ -217,8 +217,8 @@ class _RealSenseCamera:
                                            dtype=np.float32)
             if continuous:
                 actual = self.profile.get_stream(rs.stream.color).as_video_stream_profile()
-                if (actual.width(), actual.height(), actual.fps()) != (640, 480, 30):
-                    raise RuntimeError('Continuous recording requires native 640x480 at 30 FPS')
+                if (actual.width(), actual.height(), actual.fps()) != (width, height, 30):
+                    raise RuntimeError('Camera did not open at the requested native resolution and 30 FPS')
         except BaseException:
             try:
                 self.pipeline.stop()
@@ -294,7 +294,7 @@ class YAMRobot(Robot):
                    'right_gripper_limits', 'joint_low', 'joint_high',
                    'left_gripper_calibration_offset', 'right_gripper_calibration_offset',
                    'joint_max_step', 'joint_step_mode', 'joint_limit_mode', 'joint_limit_margin', 'gripper_max_step',
-                   'playback_mode', 'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera', 'startup_joint_position', 'open_grippers_after_home'}
+                   'capture_width', 'capture_height', 'playback_mode', 'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera', 'startup_joint_position', 'open_grippers_after_home'}
         if settings.keys() - allowed:
             raise ValueError(f'Unknown YAM settings: {sorted(settings.keys() - allowed)}')
         # Only a Policy Server that asks for depth (CaP-X models) turns it on.
@@ -369,6 +369,11 @@ class YAMRobot(Robot):
         timeout = settings.get('camera_timeout_ms', 1000)
         if type(timeout) is not int or not 1 <= timeout <= 10000:
             raise ValueError('camera_timeout_ms must be an integer in [1, 10000]')
+        capture_width = settings.get('capture_width', 640)
+        capture_height = settings.get('capture_height', 480)
+        if (capture_width, capture_height) not in ((640, 480), (1280, 720)):
+            raise ValueError('YAM capture must be 640x480 or 1280x720')
+        camera_options = {} if (capture_width, capture_height) == (640, 480) else dict(width=capture_width, height=capture_height)
         self._roboeval = None
         self._roboeval_calibration_error = None
         self._camera_serials = dict(config.cameras)
@@ -378,9 +383,9 @@ class YAMRobot(Robot):
         try:
             # Check cameras before enabling either arm. No automatic homing.
             for name in CAMERAS:
-                self.cameras[name] = (_RealSenseCamera(config.cameras[name], timeout, depth=True, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {}))
+                self.cameras[name] = (_RealSenseCamera(config.cameras[name], timeout, depth=True, **camera_options, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {}))
                                       if name == self.depth_role
-                                      else _RealSenseCamera(config.cameras[name], timeout, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {})))
+                                      else _RealSenseCamera(config.cameras[name], timeout, **camera_options, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {})))
                 self.cameras[name].read()
                 if getattr(config, "roboeval_setup", ""):
                     try:

@@ -89,10 +89,10 @@ async def test_inference_overlaps_playback_and_cleanup(monkeypatch):
         await asyncio.sleep(.04)
         return SimpleNamespace(plan_id=len(calls), done=len(calls)==2)
     steps = await run_test(monkeypatch, infer, r, lambda:False)
-    assert steps == 10
+    assert steps == 5  # Terminal zeros are not an executable second chunk.
     assert [c[0] for c in calls] == [0,5]
     assert calls[1][1] > calls[0][1]
-    assert len(r.sent) > 35
+    assert len(r.sent) > 25
     count = len(r.sent)
     await asyncio.sleep(.02)
     assert len(r.sent) == count
@@ -203,3 +203,15 @@ def test_feedback_stale_and_gross_separation():
     target = np.full(14,1.1)
     assert m.evaluate(z,z,z,np.ones(14),target,now=0,wall_time=1) is None
     assert m.evaluate(z,z,z,np.ones(14),target,now=.051,wall_time=1).code == 'leader_follower_separation'
+
+
+def test_control_trace_records_arrays_and_completion(tmp_path):
+    import json
+    from colosseum_client.control_trace import ControlTrace
+    path = tmp_path/'control-trace.jsonl'
+    t = ControlTrace(path)
+    t.emit('command', target=np.zeros(14), feedback={'velocity':np.ones(14)})
+    t.close()
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    assert rows[0]['feedback']['velocity'] == [1]*14
+    assert rows[-1] == {'kind':'trace_end','dropped':0}

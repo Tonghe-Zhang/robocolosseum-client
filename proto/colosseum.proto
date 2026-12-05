@@ -124,6 +124,8 @@ message ActionPlan {
   Tensor actions = 6;
   // The policy declares the task complete; actions must be zeros and the Client ends the trial.
   bool done = 7;
+  // Optional two-element YAM stationary-arm mask for smooth settling.
+  repeated bool stationary_arms = 12;
   // Optional recording evidence; never used for robot execution.
   Tensor raw_actions = 8;
   string raw_action_space = 9;

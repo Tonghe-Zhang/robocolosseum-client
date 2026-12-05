@@ -55,9 +55,9 @@ commands and automatic recovery homing, and requires shutdown/restart. The
 operator must support the arms before acknowledging torque release. Legacy
 mode retains its original clipping. Joint position bounds, finite-value checks,
 and normalized gripper bounds remain enforced. The Docker server still
-owns IK, action decoding, model history, and reasoning. Its HTTP API does not
-expose deploy-anything's explicit reasoning/subtask events or stationary-arm
-metadata. Camera resolution and preprocessing are unchanged.
+owns IK, action decoding, model history, and reasoning. Its HTTP API does not expose explicit reasoning/subtask events. The paired
+current-observation server contract below forwards completion and stationary-arm
+metadata and restores native 720p capture.
 
 The observation for a successor is read from cached images and current joints
 when the chunk-start event is handled (nominal 2 ms poll, subject to scheduling),
@@ -75,3 +75,28 @@ Hardware-free tests cover cross-chunk continuity, late-arrival interpolation,
 deadline hold, command independence from inference waits, stop during inference,
 and cleanup. Live timing and motion comparison is still required before claiming
 complete equivalence with deploy-anything.
+
+### Current-observation server contract
+
+The aligned local deployment enables `client_pipelined: true` on the YAM HTTP
+adapter. This requires the patched model service acknowledging
+`execution: client_pipelined` and echoing `observation_seq`. The service returns
+that observation's result; only this client's playback schedules lookahead.
+Legacy server-side async scheduling remains available when the option is absent.
+
+A terminal response drains already accepted playback and ends the trial; its
+zero sentinel is never sent to the motors. Optional `stationary_arms` metadata
+is carried in ActionPlan field 12 and passed to the vendored settling logic.
+Both the policy bridge and client must include this protocol extension.
+
+The rig config selects `capture_width: 1280` and `capture_height: 720` in
+`adapter_config`. The bridge's `[yam]` extra supplies OpenCV for the exact
+INTER_AREA preprocessing: top crop (160,180,960,540), wrists half-size 640x360.
+Prepared images are accepted by the model server without a second crop.
+Legacy native 640x480 input is still supported. No JPEG conversion is added.
+
+Each recorded linear trial writes `control-trace.jsonl`: requests/responses,
+200 Hz sent targets, latest measured joint position/velocity/effort, tick lateness,
+playback boundaries and underflows. The writer is bounded and asynchronous.
+Reasoning can still exceed the five-step action window; playback holds after
+its bounded extrapolation rather than manufacturing further actions.

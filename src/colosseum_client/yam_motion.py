@@ -14,6 +14,7 @@ class YAMMotionMonitor:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.command = None
+        self.latest = None
         self.fault = None
         self.thread = threading.Thread(target=self._run, name='yam-feedback-monitor', daemon=True)
 
@@ -35,6 +36,7 @@ class YAMMotionMonitor:
             try:
                 q, v, effort, stamps = self.snapshot()
                 with self.lock:
+                    self.latest = dict(position=q, velocity=v, effort=effort, feedback_wall_time=stamps)
                     fault = self.check.evaluate(q, v, effort, stamps, self.command,
                                                 now=time.monotonic(), wall_time=time.time())
                 if fault is not None:
