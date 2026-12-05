@@ -935,3 +935,65 @@ async def test_zero_ramp_cancellation_stops_commands(hardware, monkeypatch):
         await robot.finish_trial(call)
     assert all(len(arm.commands) == 1 for arm in robot.arms)
     robot.close()
+
+@pytest.mark.asyncio
+async def test_startup_linear_ramp_and_interrupt(hardware, monkeypatch):
+    goal = np.tile([0, 0, np.pi / 9, -np.pi / 9, 0, 0], 2)
+    cfg = config()
+    robot = make_robot(replace(cfg, adapter_config={**cfg.adapter_config,
+        'startup_joint_position': goal.tolist()}))
+    starts = [arm.position.copy() for arm in robot.arms]
+    for arm in robot.arms:
+        original = arm.command_joint_pos
+        def follow(value, arm=arm, original=original):
+            original(value)
+            arm.position = value.copy()
+        arm.command_joint_pos = follow
+    async def call(fn, *args): return fn(*args)
+    async def sleep(_): pass
+    monkeypatch.setattr(yam.asyncio, 'sleep', sleep)
+    await robot.move_to_startup(call, lambda: False)
+    for i, (arm, start) in enumerate(zip(robot.arms, starts)):
+        actions = np.vstack([start, *arm.commands])
+        assert np.max(np.abs(np.diff(actions[:, :6], axis=0))) <= .15/30 + 1e-9
+        assert arm.position[6] == 1
+        assert np.max(np.diff(actions[:, 6])) <= 1/30 + 1e-9
+        np.testing.assert_allclose(arm.position[:6], goal[i*6:(i+1)*6], atol=1e-15)
+    count = len(robot.arms[0].commands)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        await robot.move_to_startup(call, lambda: True)
+    assert len(robot.arms[0].commands) == count
+    robot.close()
+
+
+def test_startup_pose_outside_limits_opens_no_hardware(hardware):
+    cfg = config()
+    with pytest.raises(ValueError, match='startup_joint_position'):
+        make_robot(replace(cfg, adapter_config={**cfg.adapter_config,
+            'startup_joint_position': [4]*12}))
+    assert hardware == []
+
+@pytest.mark.asyncio
+async def test_open_grippers_only_after_home(hardware, monkeypatch):
+    cfg = config()
+    robot = make_robot(replace(cfg, adapter_config={**cfg.adapter_config,
+        'open_grippers_after_home': True}))
+    starts = [a.position.copy() for a in robot.arms]
+    for arm in robot.arms:
+        original = arm.command_joint_pos
+        def follow(value, arm=arm, original=original):
+            original(value)
+            arm.position = value.copy()
+        arm.command_joint_pos = follow
+    async def call(fn, *args): return fn(*args)
+    async def sleep(_): pass
+    monkeypatch.setattr(yam.asyncio, 'sleep', sleep)
+    await robot.finish_trial(call)
+    for arm, start in zip(robot.arms, starts):
+        commands = np.array(arm.commands)
+        changed = commands[:, 6] != start[6]
+        assert changed.any()
+        np.testing.assert_array_equal(commands[changed, :6], 0)
+        assert arm.position[6] == 1
+        assert np.max(np.diff(commands[:, 6])) <= 1/30 + 1e-9
+    robot.close()

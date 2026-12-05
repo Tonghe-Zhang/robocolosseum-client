@@ -765,6 +765,9 @@ def install_hooks():
         return obs
     ev.read_observation = observe
 
+    previous_stop = ev.policy_stop_requested
+    ev.policy_stop_requested = lambda: PROMPTS.finish_now.is_set() or previous_stop()
+
     execute = ev.execute_robot_action_async
 
     async def execute_unless_stopped(robot, action, step, robot_call, enabled=True):

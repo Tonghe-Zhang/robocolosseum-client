@@ -294,7 +294,7 @@ class YAMRobot(Robot):
                    'right_gripper_limits', 'joint_low', 'joint_high',
                    'left_gripper_calibration_offset', 'right_gripper_calibration_offset',
                    'joint_max_step', 'joint_step_mode', 'joint_limit_mode', 'joint_limit_margin', 'gripper_max_step',
-                   'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera'}
+                   'playback_mode', 'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera', 'startup_joint_position', 'open_grippers_after_home'}
         if settings.keys() - allowed:
             raise ValueError(f'Unknown YAM settings: {sorted(settings.keys() - allowed)}')
         # Only a Policy Server that asks for depth (CaP-X models) turns it on.
@@ -304,6 +304,9 @@ class YAMRobot(Robot):
         self.low = _vector(settings.get('joint_low'), 12, 'joint_low')
         self.high = _vector(settings.get('joint_high'), 12, 'joint_high')
         self.max_step = _vector(settings.get('joint_max_step'), 12, 'joint_max_step')
+        self.playback_mode = settings.get('playback_mode', 'legacy')
+        if self.playback_mode not in ('legacy', 'linear'):
+            raise ValueError('playback_mode must be legacy or linear')
         self.joint_step_mode = settings.get('joint_step_mode', 'reject')
         tolerance = settings.get('zero_position_tolerance', .05)
         if (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float))
@@ -336,6 +339,14 @@ class YAMRobot(Robot):
             raise ValueError('YAM requires joint_low < joint_high and positive joint_max_step')
         if np.any(self.low > 0) or np.any(self.high < 0):
             raise ValueError('YAM normal finish requires zero within all joint limits')
+        self.open_grippers_after_home = settings.get('open_grippers_after_home', False)
+        if not isinstance(self.open_grippers_after_home, bool):
+            raise ValueError('open_grippers_after_home must be boolean')
+        startup = settings.get('startup_joint_position')
+        self.startup_joint_position = None if startup is None else _vector(startup, 12, 'startup_joint_position')
+        if self.startup_joint_position is not None and np.any(
+                (self.startup_joint_position < self.low) | (self.startup_joint_position > self.high)):
+            raise ValueError('startup_joint_position must be within joint limits')
         channels = [settings.get(f'{side}_channel') for side in ('left', 'right')]
         if any(not isinstance(c, str) or not c.strip() for c in channels) or channels[0] == channels[1]:
             raise ValueError('YAM requires distinct left_channel and right_channel')
@@ -696,7 +707,27 @@ class YAMRobot(Robot):
         self._send_action(value)
         self._last_command = value
 
+    def enable_linear_monitor(self):
+        if getattr(self, '_linear_monitor', None) is None:
+            from ..yam_motion import YAMMotionMonitor, configure_deployment_gains
+            monitor = YAMMotionMonitor(self)
+            monitor.snapshot()  # Verify SDK support before allowing un-clipped control.
+            configure_deployment_gains(self.arms)
+            self._linear_monitor = monitor
+            monitor.thread.start()
+
     def _send_action(self, action):
+        monitor = getattr(self, '_linear_monitor', None)
+        if monitor is None:
+            return self._send_action_unlocked(action)
+        with monitor.lock:
+            if monitor.fault is not None:
+                raise RuntimeError(f'Latched YAM motion fault: {monitor.fault}')
+            result = self._send_action_unlocked(action)
+            monitor.command = np.asarray(action).copy()
+            return result
+
+    def _send_action_unlocked(self, action):
         if self.closed:
             raise RuntimeError('YAM is closed')
         value = self._validated_action(action)
@@ -709,11 +740,89 @@ class YAMRobot(Robot):
             if self._roboeval is not None:
                 self._roboeval.sent("right", value[7:])
         except BaseException:
+            monitor = getattr(self, '_linear_monitor', None)
+            if monitor is not None:
+                monitor.trip('YAM command publication failed')
+                raise
             try:
                 self.close()
             except Exception:
                 log.exception('YAM command failure cleanup failed')
             raise
+
+    async def move_to_startup(self, robot_call, interrupted):
+        """Ramp to the startup pose with open grippers before first observation/inference."""
+        goal = self.startup_joint_position
+        if goal is None:
+            return
+        if getattr(self, 'playback_mode', 'legacy') == 'linear':
+            return await self._move_to_startup_linear(robot_call, interrupted)
+        left, right = await robot_call(self._read_positions)
+        start = np.r_[left[:6], right[:6]]
+        self._validated_action(np.r_[left, right])
+        grippers = np.array([left[6], right[6]])
+        # One common interpolation fraction preserves the joint-space line.
+        increment = np.minimum(self.max_step, .15 / 30)
+        steps = max(1, int(np.ceil(np.max(np.abs(goal - start) / increment))),
+                    int(np.ceil(np.max(1 - grippers) / min(self.gripper_max_step, 1 / 30))))
+        print('YAM startup: moving to configured pose before inference.', flush=True)
+        deadline = time.monotonic() + steps / 30 + 10
+        tick = 0
+        settled = 0
+        while time.monotonic() < deadline:
+            if interrupted():
+                raise RuntimeError('YAM startup interrupted before inference')
+            tick += 1
+            fraction = min(tick / steps, 1.0)
+            target = start + fraction * (goal - start)
+            opening = grippers + fraction * (1 - grippers)
+            action = np.r_[target[:6], opening[0], target[6:], opening[1]]
+            await robot_call(self._send_action, action)
+            self._last_command = action.copy()
+            await asyncio.sleep(1 / 30)
+            left, right = await robot_call(self._read_positions)
+            measured = np.r_[left[:6], right[:6]]
+            settled = settled + 1 if tick >= steps and np.all(
+                np.abs(measured - goal) <= self.zero_position_tolerance) and min(left[6], right[6]) >= .95 else 0
+            if settled >= 3:
+                print('YAM startup pose reached; ready for first observation.', flush=True)
+                return
+        raise RuntimeError('YAM startup pose not reached; inference has not started')
+
+    async def _move_to_startup_linear(self, robot_call, interrupted):
+        """Use the same bounded bootstrap as the vendored playback controller."""
+        from ..playback.fixed_target_playback import FixedTargetPlayback
+        self.enable_linear_monitor()
+        left, right = await robot_call(self._read_positions)
+        start = self._validated_action(np.r_[left, right])
+        goal = self.startup_joint_position
+        target = self._validated_action(np.r_[goal[:6], 1., goal[6:], 1.])
+        indices = np.r_[0:6, 7:13]
+        if (np.all(np.abs(start[indices] - target[indices]) <= self.zero_position_tolerance)
+                and min(start[6], start[13]) >= .95):
+            return  # Already there: no artificial ramp or settling delay.
+        begin = time.monotonic()
+        motion = FixedTargetPlayback(start, target, 1 / 200, 1., begin)
+        print(f'YAM startup: bounded command ramp {motion.duration * 1000:.0f} ms; '
+              'then checking measured arrival.', flush=True)
+        settled = 0
+        tick = begin
+        while time.monotonic() < begin + motion.duration + 10:
+            if interrupted():
+                raise RuntimeError('YAM startup interrupted before inference')
+            action, finished = motion.sample(time.monotonic())
+            await robot_call(self._send_action, action)
+            self._last_command = action.copy()
+            left, right = await robot_call(self._read_positions)
+            measured = np.r_[left[:6], right[:6]]
+            settled = settled + 1 if finished and np.all(
+                np.abs(measured - goal) <= self.zero_position_tolerance
+            ) and min(left[6], right[6]) >= .95 else 0
+            if settled >= 3:
+                return
+            tick = max(tick + 1 / 200, time.monotonic())
+            await asyncio.sleep(max(0, tick - time.monotonic()))
+        raise RuntimeError('YAM startup pose not reached; inference has not started')
 
     async def finish_trial(self, robot_call):
         """Return to zero; caller must gate execution and cancellation.
@@ -754,6 +863,23 @@ class YAMRobot(Robot):
             measured = np.r_[left[:6], right[:6]]
             settled = settled + 1 if np.all(target == 0) and np.all(np.abs(measured) <= self.zero_position_tolerance) else 0
             if settled >= 3:
+                if self.open_grippers_after_home:
+                    print('YAM home reached; opening both grippers.', flush=True)
+                    opening = np.array([left[6], right[6]])
+                    open_deadline = time.monotonic() + 5
+                    open_settled = 0
+                    while time.monotonic() < open_deadline:
+                        opening = np.minimum(1.0, opening + min(self.gripper_max_step, 1 / 30))
+                        await robot_call(self._send_action, np.r_[np.zeros(6), opening[0],
+                                                                  np.zeros(6), opening[1]])
+                        await asyncio.sleep(1 / 30)
+                        left, right = await robot_call(self._read_positions)
+                        open_settled = open_settled + 1 if (np.all(opening == 1) and
+                            min(left[6], right[6]) >= .95) else 0
+                        if open_settled >= 3:
+                            break
+                    else:
+                        raise RuntimeError('YAM grippers did not confirm open after homing')
                 print('YAM zero position reached; proceeding to torque shutdown.', flush=True)
                 return
         details = '; '.join(
@@ -783,6 +909,13 @@ class YAMRobot(Robot):
         No automatic torque release on a healthy connection. The evaluation
         caller handles first cancellation; forced exit cannot guarantee hold.
         """
+        monitor = getattr(self, '_linear_monitor', None)
+        if monitor is not None and monitor.fault is not None:
+            print(f'YAM motion fault: {monitor.fault}. Gravity+damping remains active. '
+                  'Support the arms, then type s and Enter to shut down. Restart required.', flush=True)
+            while self._zero_recovery_choice() != 'skip':
+                await asyncio.sleep(.1)
+            return
         while True:
             left, right = await robot_call(self._read_positions)
             await robot_call(self._send_action, np.r_[left, right])
@@ -809,6 +942,9 @@ class YAMRobot(Robot):
     def close(self):
         if self.closed:
             return
+        monitor = getattr(self, '_linear_monitor', None)
+        if monitor is not None:
+            monitor.close()
         self.closed = True
         errors = []
         self._telemetry_stop.set()

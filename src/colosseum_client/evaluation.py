@@ -360,6 +360,10 @@ def optional_event(path, assignment_id, run_id, kind, **details):
             print(f'Cannot persist event error report: {report_error}', flush=True)
 
 
+def policy_stop_requested():
+    return INTERRUPT.is_set()
+
+
 async def run_trial(config, assignment, run, path, api, *, robot_factory=make_robot,
                     execute_action=True, confirm_live=None):
     # ZeroRPC/gevent connections must be created and used on the same OS thread.
@@ -462,6 +466,9 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                     start_pose = await robot_call(prepare, client.model)
                     if start_pose:
                         print(f'Moved to the start pose configured for {start_pose}.', flush=True)
+            startup = getattr(robot, 'move_to_startup', None)
+            if startup is not None and execute_action and not config.test:
+                await startup(robot_call, INTERRUPT.is_set)
             if config.test and local_mode:
                 await robot_call(robot.configure_model, client.model)
             # Navigation adapters read the goal and limits from the Router's task.
@@ -515,102 +522,110 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
             navigation = task.get('navigation') or {}
             timeout_s = navigation.get('timeout_s', 300 if robot.action_space_name == 'base_velocity' else None)
             deadline = None if timeout_s is None else time.monotonic() + float(timeout_s)
-            while step < task['max_steps']:
-                if sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
-                    sys.stdin.readline()
-                    if step > 0:
-                        event('operator_finish_requested', control_step=step, source='client_stdin')
+            if getattr(robot, 'playback_mode', 'legacy') == 'linear' and execute_action:
+                from .linear_trial import run_linear_trial
+                step = await run_linear_trial(
+                    robot=robot, client=client, config=config, task=task,
+                    robot_call=robot_call, read_observation=read_observation,
+                    stopped=policy_stop_requested, recorder=recorder, roboeval=roboeval,
+                    event=event, local_mode=local_mode, deadline=deadline)
+            else:
+                while step < task['max_steps']:
+                    if sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
+                        sys.stdin.readline()
+                        if step > 0:
+                            event('operator_finish_requested', control_step=step, source='client_stdin')
+                            break
+                    if INTERRUPT.is_set():
+                        INTERRUPT.clear()
+                        event('software_stop_requested', control_step=step, source='client_interrupt')
+                        print('Trial interrupted by the operator.', flush=True)
                         break
-                if INTERRUPT.is_set():
-                    INTERRUPT.clear()
-                    event('software_stop_requested', control_step=step, source='client_interrupt')
-                    print('Trial interrupted by the operator.', flush=True)
-                    break
-                if deadline is not None and time.monotonic() >= deadline:
-                    print(f'Trial reached its {timeout_s}s navigation timeout.', flush=True)
-                    break
-                started = time.monotonic()
-                current = await robot_call(read_observation, robot, step, 'step_start')
-                captured_at = time.monotonic()
-                if actions is None or chunk_index >= len(actions):
-                    encoding = config.image_encoding
-                    if encoding == 'png' and local_mode:
-                        # Native PNG compression releases the GIL; don't block the
-                        # asyncio stop/heartbeat handling during image preparation.
-                        observation = await asyncio.to_thread(protobuf_observation, current,
-                            instruction=task['instruction'], control_step=step, image_encoding=encoding)
-                    else:
-                        observation = protobuf_observation(current, instruction=task['instruction'], control_step=step, image_encoding='raw' if local_mode else config.image_encoding, jpeg_quality=config.jpeg_quality)
-                    request_at = time.monotonic()
-                    provenance = (roboeval.call(getattr(robot, 'roboeval_observation_timing', lambda: {}))
-                                  if roboeval is not None else {}) or {}
-                    call_id = f"{run['id']}:{step}"
-                    try:
-                        plan = await client.infer(observation, deadline_ms=config.deadline_ms)
-                    except BaseException as inference_error:
-                        event('inference', stamp=request_at, call_id=call_id,
-                            observation_monotonic_s=captured_at, observation_started_monotonic_s=started,
-                            action_ready_monotonic_s=None, observation_sources=provenance,
-                            status='cancelled' if isinstance(inference_error, asyncio.CancelledError) else 'error',
-                            error_type=type(inference_error).__name__, error=str(inference_error))
-                        raise
-                    ready_at = time.monotonic()
-
-                    actions = action_chunk(plan, control_step=step, expected_dim=robot.action_dim)
-                    if roboeval is not None:
-                        event('inference', stamp=request_at, call_id=call_id, plan_id=plan.plan_id,
-                            request_sequence=plan.request_sequence, start_step=plan.start_step,
-                            observation_monotonic_s=captured_at, observation_started_monotonic_s=started,
-                            action_ready_monotonic_s=ready_at, observation_sources=provenance,
-                            executable_prefix_length=len(actions), status='ready')
-                        roboeval.plan(plan, action_space=robot.action_space_name,
-                                      executable_length=len(actions))
-                    plan_done = bool(getattr(plan, 'done', False))
-                    chunk_index = 0
-                    begin_chunk = getattr(robot, 'begin_chunk', None)
-                    if begin_chunk is not None:
-                        await robot_call(begin_chunk)
-                    print(f'Received action chunk at step {step}: {len(actions)} actions (execution {"enabled" if execute_action else "skipped"}).', flush=True)
-                action = actions[chunk_index]
-                if roboeval is not None:
-                    roboeval.select(plan.plan_id, chunk_index, step)
-                eef_mode = local_mode and native_mode == 'eef_delta_pose'
-                if local_mode:
-                    await client.before_action(step)
-                sent = await execute_robot_action_async(robot, action, step, robot_call, execute_action)
-                if sent is ACTION_EXECUTION_SKIPPED:
-                    event('operator_finish_requested', control_step=step, source='ui_stop_before_execution')
-                    break
-                executed_at = time.monotonic() if execute_action else None
-                if eef_mode:
-                    # SO101 EEF: record the joint command the driver accepted after IK.
-                    accepted = np.asarray(sent, dtype=np.float32)
-                    if accepted.shape != (client.model['action_dim'],) or not np.isfinite(accepted).all():
-                        raise ValueError('SO101 EEF driver did not report a valid accepted joint command')
-                    if recorder is not None:
-                        recorder.add(current, accepted, captured_at=captured_at)
-                    path.mkdir(parents=True, exist_ok=True)
-                    with (path / 'eef-actions.jsonl').open('a', encoding='utf-8') as target_log:
-                        target_log.write(json.dumps({'step': step, 'eef_delta': np.asarray(action).tolist(),
-                                                     'accepted_joint_command': accepted.tolist()}) + '\n')
-                elif recorder is not None:
-                    if robot.action_space_name == 'eef_abs_pose':
-                        if sent is None:
-                            raise RuntimeError('YAM EE step returned no sent joint command')
-                        recorder.add(current, sent, captured_at=captured_at, policy_action=action)
-                    else:
-                        if getattr(config, 'roboeval_state_hz', 0):
-                            recorder.add(current, action, captured_at=captured_at,
-                                         action_executed_monotonic_s=executed_at)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        print(f'Trial reached its {timeout_s}s navigation timeout.', flush=True)
+                        break
+                    started = time.monotonic()
+                    current = await robot_call(read_observation, robot, step, 'step_start')
+                    captured_at = time.monotonic()
+                    if actions is None or chunk_index >= len(actions):
+                        encoding = config.image_encoding
+                        if encoding == 'png' and local_mode:
+                            # Native PNG compression releases the GIL; don't block the
+                            # asyncio stop/heartbeat handling during image preparation.
+                            observation = await asyncio.to_thread(protobuf_observation, current,
+                                instruction=task['instruction'], control_step=step, image_encoding=encoding)
                         else:
-                            recorder.add(current, action, captured_at=captured_at)
-                chunk_index += 1
-                step += 1
-                if plan_done:
-                    print('Policy declared the task done; its stop command was executed.', flush=True)
-                    break
-                # Include observation, inference and execution in the control period.
-                await asyncio.sleep(max(0, 1/trial_hz - (time.monotonic() - started)))
+                            observation = protobuf_observation(current, instruction=task['instruction'], control_step=step, image_encoding='raw' if local_mode else config.image_encoding, jpeg_quality=config.jpeg_quality)
+                        request_at = time.monotonic()
+                        provenance = (roboeval.call(getattr(robot, 'roboeval_observation_timing', lambda: {}))
+                                      if roboeval is not None else {}) or {}
+                        call_id = f"{run['id']}:{step}"
+                        try:
+                            plan = await client.infer(observation, deadline_ms=config.deadline_ms)
+                        except BaseException as inference_error:
+                            event('inference', stamp=request_at, call_id=call_id,
+                                observation_monotonic_s=captured_at, observation_started_monotonic_s=started,
+                                action_ready_monotonic_s=None, observation_sources=provenance,
+                                status='cancelled' if isinstance(inference_error, asyncio.CancelledError) else 'error',
+                                error_type=type(inference_error).__name__, error=str(inference_error))
+                            raise
+                        ready_at = time.monotonic()
+
+                        actions = action_chunk(plan, control_step=step, expected_dim=robot.action_dim)
+                        if roboeval is not None:
+                            event('inference', stamp=request_at, call_id=call_id, plan_id=plan.plan_id,
+                                request_sequence=plan.request_sequence, start_step=plan.start_step,
+                                observation_monotonic_s=captured_at, observation_started_monotonic_s=started,
+                                action_ready_monotonic_s=ready_at, observation_sources=provenance,
+                                executable_prefix_length=len(actions), status='ready')
+                            roboeval.plan(plan, action_space=robot.action_space_name,
+                                          executable_length=len(actions))
+                        plan_done = bool(getattr(plan, 'done', False))
+                        chunk_index = 0
+                        begin_chunk = getattr(robot, 'begin_chunk', None)
+                        if begin_chunk is not None:
+                            await robot_call(begin_chunk)
+                        print(f'Received action chunk at step {step}: {len(actions)} actions (execution {"enabled" if execute_action else "skipped"}).', flush=True)
+                    action = actions[chunk_index]
+                    if roboeval is not None:
+                        roboeval.select(plan.plan_id, chunk_index, step)
+                    eef_mode = local_mode and native_mode == 'eef_delta_pose'
+                    if local_mode:
+                        await client.before_action(step)
+                    sent = await execute_robot_action_async(robot, action, step, robot_call, execute_action)
+                    if sent is ACTION_EXECUTION_SKIPPED:
+                        event('operator_finish_requested', control_step=step, source='ui_stop_before_execution')
+                        break
+                    executed_at = time.monotonic() if execute_action else None
+                    if eef_mode:
+                        # SO101 EEF: record the joint command the driver accepted after IK.
+                        accepted = np.asarray(sent, dtype=np.float32)
+                        if accepted.shape != (client.model['action_dim'],) or not np.isfinite(accepted).all():
+                            raise ValueError('SO101 EEF driver did not report a valid accepted joint command')
+                        if recorder is not None:
+                            recorder.add(current, accepted, captured_at=captured_at)
+                        path.mkdir(parents=True, exist_ok=True)
+                        with (path / 'eef-actions.jsonl').open('a', encoding='utf-8') as target_log:
+                            target_log.write(json.dumps({'step': step, 'eef_delta': np.asarray(action).tolist(),
+                                                         'accepted_joint_command': accepted.tolist()}) + '\n')
+                    elif recorder is not None:
+                        if robot.action_space_name == 'eef_abs_pose':
+                            if sent is None:
+                                raise RuntimeError('YAM EE step returned no sent joint command')
+                            recorder.add(current, sent, captured_at=captured_at, policy_action=action)
+                        else:
+                            if getattr(config, 'roboeval_state_hz', 0):
+                                recorder.add(current, action, captured_at=captured_at,
+                                             action_executed_monotonic_s=executed_at)
+                            else:
+                                recorder.add(current, action, captured_at=captured_at)
+                    chunk_index += 1
+                    step += 1
+                    if plan_done:
+                        print('Policy declared the task done; its stop command was executed.', flush=True)
+                        break
+                    # Include observation, inference and execution in the control period.
+                    await asyncio.sleep(max(0, 1/trial_hz - (time.monotonic() - started)))
             if roboeval is not None and local_mode and hasattr(client, 'drain_recording'):
                 try:
                     terminal = await client.drain_recording()
