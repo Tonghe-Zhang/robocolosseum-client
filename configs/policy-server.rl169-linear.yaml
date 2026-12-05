@@ -1,0 +1,32 @@
+host: 127.0.0.1
+port: 8000
+backend:
+  name: vla
+  options:
+    http_timeout_seconds: 120
+models:
+- name: yam-rl169-fp8-selfcheck-a
+  model_type: vla
+  url: https://huggingface.co/local-only/yam-rl169-fp8-a
+  revision: 1dc6e4e8047682b1b4a6166be9013cf20eea439a
+  action_space: joint_position
+  action_dim: 14
+  control_hz: 30
+  max_horizon: 5
+  endpoint: http://127.0.0.1:8202
+  backend_options: &id001
+    robot_type: yam
+    adapter: molmoact2_yam
+    num_steps: 10
+    reset_on_session_start: true
+    client_pipelined: true
+- name: yam-rl169-fp8-selfcheck-b
+  model_type: vla
+  url: https://huggingface.co/local-only/yam-rl169-fp8-b
+  revision: 1dc6e4e8047682b1b4a6166be9013cf20eea439a
+  action_space: joint_position
+  action_dim: 14
+  control_hz: 30
+  max_horizon: 5
+  endpoint: http://127.0.0.1:8202
+  backend_options: *id001
