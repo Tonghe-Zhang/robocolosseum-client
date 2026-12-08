@@ -122,7 +122,7 @@ async def run_linear_trial(*, robot, client, config, task, robot_call, read_obse
         captured = time.monotonic()
         observation = await asyncio.to_thread(
             protobuf_observation, current, instruction=task['instruction'], control_step=step,
-            image_encoding='raw' if local_mode else config.image_encoding,
+            image_encoding=config.image_encoding,
             jpeg_quality=config.jpeg_quality)
         sent = time.monotonic()
         if trace is not None:

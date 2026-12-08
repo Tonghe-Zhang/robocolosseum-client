@@ -47,7 +47,7 @@ The existing GUI reuses `record_evals.py` and `review_evals.py`. B6 events are a
 
 Site-specific `yam2` aliases, the independent SQLite completion-date uploader and extra Router TCP diagnostics are excluded. The original `yam` adapter identity, evaluation-ID upload command and connection lifecycle remain.
 
-New recording settings are `roboeval_setup` (private geometry/calibration) and `roboeval_state_hz` (0 legacy, 100 continuous). Optional local PNG uses the existing `image_encoding` field. Default raw and remote JPEG remain. Dependency extras and lockfile are unchanged; pinned I2RT already supplies MuJoCo.
+New recording settings are `roboeval_setup` (private geometry/calibration) and `roboeval_state_hz` (0 legacy, 100 continuous). Optional local PNG uses the existing `image_encoding` field. JPEG quality 85 is the default for local and remote transport; raw remains optional. Dependency extras and lockfile are unchanged; pinned I2RT already supplies MuJoCo.
 
 `export_expanded_run` remains the common export entrypoint; consumers use its returned path. Failed latest exports cannot silently select older data. The unused historical dual-rate export tool and independent station UI are excluded.
 

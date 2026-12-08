@@ -235,3 +235,12 @@ def test_country_override_rejects_invalid(tmp_path, country):
     path.write_text(yaml.safe_dump(dict(url='wss://router.example.com', token='clt_test', cameras={'head_image': '123'}, country=country)))
     with pytest.raises(ValueError, match='country'):
         RobotClientConfig.from_yaml(path)
+
+
+def test_jpeg_is_default_for_local_transport(tmp_path):
+    path = tmp_path / 'robot.yaml'
+    path.write_text('url: ws://localhost\ntoken: test\ncameras: {head_image: "123"}\n'
+                    'policy_server_url: ws://localhost:8000\n')
+    config = RobotClientConfig.from_yaml(path)
+    assert config.image_encoding == 'jpeg'
+    assert config.jpeg_quality == 85

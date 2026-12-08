@@ -45,9 +45,8 @@ class RobotClientConfig:
     deadline_ms: int = 30000
     image_width: int = 512
     image_height: int = 288
-    # Remote (Router-relayed) trials only: JPEG cuts a 3-camera YAM observation from ~2.8 MB to ~0.13 MB.
-    # Local mode always sends RAW_RGB to the loopback Policy Server.
-    image_encoding: str = "raw"
+    # JPEG is used for local and remote observations; raw/PNG remain explicit options.
+    image_encoding: str = "jpeg"
     jpeg_quality: int = 85
 
     @property
@@ -208,7 +207,7 @@ class RobotClientConfig:
             deadline_ms=value.get("deadline_ms", cls.deadline_ms),
             image_width=value.get("image_width", 512),
             image_height=value.get("image_height", 288),
-            image_encoding=value.get("image_encoding", "raw"),
+            image_encoding=value.get("image_encoding", "jpeg"),
             jpeg_quality=value.get("jpeg_quality", 85),
         )
         if not isinstance(config.roboeval_setup, str):

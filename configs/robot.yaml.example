@@ -107,11 +107,11 @@ policy_server_url: ws://localhost:8000
 ## Raise it on slow uplinks: a pong waits behind the observation being uploaded.
 # policy_ping_timeout: 60
 
-## Camera encoding for remote (Router-relayed) trials: raw or jpeg. JPEG cuts a
-## three-camera YAM observation from about 2.8 MB to 0.13 MB per chunk; the Policy
-## Server must decode JPEG (colosseum-policy-server SDK with opencv). Local mode
-## always sends raw.
-# image_encoding: raw
+## Camera encoding for local and remote trials: JPEG quality 85 by default.
+## raw and png remain explicit options (PNG requires local mode).
+## The policy bridge must support JPEG decoding. End-to-end JPEG pass-through
+## additionally requires the updated model receiver and bridge jpeg_images option.
+# image_encoding: jpeg
 # jpeg_quality: 85
 
 ## Use the local Policy Server's effective action contract for the assigned model.

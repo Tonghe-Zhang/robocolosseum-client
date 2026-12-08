@@ -549,14 +549,11 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                     current = await robot_call(read_observation, robot, step, 'step_start')
                     captured_at = time.monotonic()
                     if actions is None or chunk_index >= len(actions):
-                        encoding = config.image_encoding
-                        if encoding == 'png' and local_mode:
-                            # Native PNG compression releases the GIL; don't block the
-                            # asyncio stop/heartbeat handling during image preparation.
-                            observation = await asyncio.to_thread(protobuf_observation, current,
-                                instruction=task['instruction'], control_step=step, image_encoding=encoding)
-                        else:
-                            observation = protobuf_observation(current, instruction=task['instruction'], control_step=step, image_encoding='raw' if local_mode else config.image_encoding, jpeg_quality=config.jpeg_quality)
+                        # Keep compression off the stop/heartbeat event loop in every mode.
+                        observation = await asyncio.to_thread(
+                            protobuf_observation, current, instruction=task['instruction'],
+                            control_step=step, image_encoding=config.image_encoding,
+                            jpeg_quality=config.jpeg_quality)
                         request_at = time.monotonic()
                         provenance = (roboeval.call(getattr(robot, 'roboeval_observation_timing', lambda: {}))
                                       if roboeval is not None else {}) or {}
