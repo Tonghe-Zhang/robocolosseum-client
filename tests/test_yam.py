@@ -997,3 +997,35 @@ async def test_open_grippers_only_after_home(hardware, monkeypatch):
         assert arm.position[6] == 1
         assert np.max(np.diff(commands[:, 6])) <= 1/30 + 1e-9
     robot.close()
+
+
+@pytest.mark.parametrize('offset', [-0.000954, -0.005, 0.000954])
+def test_startup_feedback_clamps_only_small_joint_boundary_offsets(offset):
+    robot = object.__new__(yam.YAMRobot)
+    robot.low = np.zeros(12)
+    robot.high = np.ones(12)
+    left = np.r_[np.full(6, .5), 1.]
+    right = left.copy()
+    right[1] = offset
+    result = robot._startup_feedback(left, right)
+    assert result[8] == max(0., offset)
+    assert right[1] == offset
+    if offset < 0:
+        with pytest.raises(ValueError, match='joint limits'):
+            robot._validated_action(np.r_[left, right])
+
+
+def test_startup_feedback_rejects_large_offset_and_invalid_gripper():
+    robot = object.__new__(yam.YAMRobot)
+    robot.low = np.zeros(12)
+    robot.high = np.ones(12)
+    left = np.r_[np.full(6, .5), 1.]
+    right = left.copy()
+    right[1] = -.006
+    with pytest.raises(ValueError, match='joint limits'):
+        robot._startup_feedback(left, right)
+    right[1] = 1.001
+    assert robot._startup_feedback(left, right)[8] == 1.
+    right[6] = 1.01
+    with pytest.raises(ValueError, match='grippers'):
+        robot._startup_feedback(left, right)

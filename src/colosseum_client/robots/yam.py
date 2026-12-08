@@ -755,6 +755,22 @@ class YAMRobot(Robot):
                 log.exception('YAM command failure cleanup failed')
             raise
 
+    def _startup_feedback(self, left, right):
+        """Clamp only small measured boundary offsets, never policy targets."""
+        value = _vector(np.r_[left, right], 14, 'YAM startup feedback').copy()
+        indices = np.r_[0:6, 7:13]
+        joints = value[indices]
+        bounded = np.clip(joints, self.low, self.high)
+        # Up to 0.005 rad (0.29 degrees) of encoder/settling offset at a limit.
+        # Commands remain inside the original bounds; larger excursions fail.
+        if np.any(np.abs(joints - bounded) > .005):
+            return self._validated_action(value)
+        if np.any(joints != bounded):
+            log.warning('YAM startup: clamping small measured boundary offset: %s',
+                        _joint_bounds_details(joints, self.low, self.high))
+        value[indices] = bounded
+        return self._validated_action(value)
+
     async def move_to_startup(self, robot_call, interrupted):
         """Ramp to the startup pose with open grippers before first observation/inference."""
         goal = self.startup_joint_position
@@ -763,9 +779,9 @@ class YAMRobot(Robot):
         if getattr(self, 'playback_mode', 'legacy') == 'linear':
             return await self._move_to_startup_linear(robot_call, interrupted)
         left, right = await robot_call(self._read_positions)
-        start = np.r_[left[:6], right[:6]]
-        self._validated_action(np.r_[left, right])
-        grippers = np.array([left[6], right[6]])
+        feedback = self._startup_feedback(left, right)
+        start = np.r_[feedback[:6], feedback[7:13]]
+        grippers = feedback[[6, 13]]
         # One common interpolation fraction preserves the joint-space line.
         increment = np.minimum(self.max_step, .15 / 30)
         steps = max(1, int(np.ceil(np.max(np.abs(goal - start) / increment))),
@@ -799,7 +815,7 @@ class YAMRobot(Robot):
         from ..playback.fixed_target_playback import FixedTargetPlayback
         self.enable_linear_monitor()
         left, right = await robot_call(self._read_positions)
-        start = self._validated_action(np.r_[left, right])
+        start = self._startup_feedback(left, right)
         goal = self.startup_joint_position
         target = self._validated_action(np.r_[goal[:6], 1., goal[6:], 1.])
         indices = np.r_[0:6, 7:13]
